@@ -72,7 +72,9 @@ HDR10PLUS_APP_ID = 0x04
 HDR10PLUS_APP_MODE = 0x01
 
 # AV1 OBU types (only what we need)
+OBU_FRAME_HEADER = 3
 OBU_METADATA = 5
+OBU_FRAME = 6
 
 # Classic distribution indices used by hdr10plus_tool JSON
 DIST_INDEX_CLASSIC = [1, 5, 10, 25, 50, 75, 90, 95, 99]
@@ -323,7 +325,8 @@ def rebuild_obus(obus: List[Obu]) -> bytes:
 
 
 def build_metadata_obu_payload_from_t35(t35: bytes) -> bytes:
-    return leb128_write(METADATA_TYPE_ITUT_T35) + t35
+    # Metadata OBUs end with trailing_bits(). Without them decoders drop the message.
+    return leb128_write(METADATA_TYPE_ITUT_T35) + t35 + b"\x80"
 
 
 def is_hdr10plus_t35(t35: bytes) -> bool:
@@ -368,7 +371,8 @@ def remove_hdr10plus_from_frame(frame_payload: bytes) -> bytes:
 
 def inject_hdr10plus_into_frame(frame_payload: bytes, t35: bytes) -> bytes:
     """
-    Remove any existing HDR10+ metadata OBUs, then append ours.
+    Remove any existing HDR10+ metadata OBUs, then add ours in front of the shown frame,
+    which is the last one of a temporal unit. Decoders apply it to the frame that follows.
     """
     obus = parse_obus(frame_payload)
     kept: List[Obu] = []
@@ -384,7 +388,8 @@ def inject_hdr10plus_into_frame(frame_payload: bytes, t35: bytes) -> bytes:
     header_byte = (0 << 7) | ((OBU_METADATA & 0x0F) << 3) | (0 << 2) | (1 << 1) | 0
     meta_obu = Obu(obu_type=OBU_METADATA, header=bytes([header_byte]), ext=b"", payload=meta_payload)
 
-    kept.append(meta_obu)
+    frames = [i for i, o in enumerate(kept) if o.obu_type in (OBU_FRAME_HEADER, OBU_FRAME)]
+    kept.insert(frames[-1] if frames else len(kept), meta_obu)
     return rebuild_obus(kept)
 
 
@@ -396,10 +401,8 @@ def decode_hdr10plus_t35_av1(t35: bytes) -> Dict:
     Decode HDR10+ ITU-T T.35 for AV1 (B5 003C 0001 04 01 ...).
 
     Bit layout implemented (aligned with SMPTE ST 2094-40 App 4, Version 1 as used by hdr10plus_tool):
-      - AV1 wrapper:
-          num_windows: 2 bits
-          reserved:    6 bits
       - Core fields:
+          num_windows: 2 bits
           targeted_system_display_maximum_luminance: 27 bits
           targeted_system_display_actual_peak_luminance_flag: 1 bit
             (if 1: parse ActualTargetedSystemDisplay grid)
@@ -541,10 +544,8 @@ def encode_hdr10plus_t35_from_scene(scene: Dict) -> bytes:
     """
     Encode a classic SceneInfo entry to HDR10+ ITU-T T.35 for AV1.
 
-    This is the inverse of decode_hdr10plus_t35_av1(), including scaling:
-      - targeted_raw = targeted_nits * 64
-      - maxscl_raw   = maxscl_out    * 32
-      - average_raw  = average_out   * 32
+    The JSON holds the coded values, so they are written unscaled, with the same bit layout
+    that decode_hdr10plus_t35_av1() reads.
 
     DistributionValues are encoded as percentiles (17-bit) with classic percentages (7-bit):
       [1, 5, 10, 25, 50, 75, 90, 95, 99]
@@ -579,19 +580,11 @@ def encode_hdr10plus_t35_from_scene(scene: Dict) -> bytes:
     knee_x = int(bez.get("KneePointX", 0))
     knee_y = int(bez.get("KneePointY", 0))
 
-    # Apply inverse scaling
-    targeted_raw = targeted_nits * 64
-    max_scl_raw = [x * 32 for x in max_scl_out]
-    average_raw = average_out * 32
-
     bw = BitWriter()
 
-    # AV1 wrapper
+    # num_windows is directly followed by the target luminance, without padding
     bw.write_bits(clamp(num_windows, 0, 3), 2)
-    bw.write_bits(0, 6)
-
-    # Core
-    bw.write_bits(clamp(targeted_raw, 0, (1 << 27) - 1), 27)
+    bw.write_bits(clamp(targeted_nits, 0, (1 << 27) - 1), 27)
 
     # v1: targeted_system_display_actual_peak_luminance_flag = 0
     bw.write_bit(0)
@@ -599,10 +592,10 @@ def encode_hdr10plus_t35_from_scene(scene: Dict) -> bytes:
     # Per-window (v1 num_windows=1, but keep loop)
     nw = clamp(num_windows, 1, 3)
     for _w in range(nw):
-        for x in max_scl_raw:
+        for x in max_scl_out:
             bw.write_bits(clamp(int(x), 0, (1 << 17) - 1), 17)
 
-        bw.write_bits(clamp(int(average_raw), 0, (1 << 17) - 1), 17)
+        bw.write_bits(clamp(average_out, 0, (1 << 17) - 1), 17)
 
         # Distributions: 9 entries
         bw.write_bits(9, 4)
